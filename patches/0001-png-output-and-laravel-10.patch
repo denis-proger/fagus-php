@@ -1,0 +1,557 @@
+diff --git a/composer.json b/composer.json
+index f4d4a9b..aeb8933 100644
+--- a/composer.json
++++ b/composer.json
+@@ -42,9 +42,6 @@
+         "laravel/framework": "PDFs from Blade views, with a facade, responses and filesystem disks (Laravel 13)",
+         "spatie/laravel-pdf": "Fagus as the `fagus` driver of laravel-pdf (^2.0)"
+     },
+-    "conflict": {
+-        "laravel/framework": "<13.0"
+-    },
+     "autoload": {
+         "psr-4": {
+             "Fagus\\": "php/fagus/src/",
+diff --git a/crates/fagus-cli/src/main.rs b/crates/fagus-cli/src/main.rs
+index aad9bab..93487e1 100644
+--- a/crates/fagus-cli/src/main.rs
++++ b/crates/fagus-cli/src/main.rs
+@@ -101,6 +101,14 @@ enum Command {
+         /// `2026-11-13T14:00:00+02:00` (default: now), so that the same input gives the same file.
+         #[arg(long)]
+         created: Option<String>,
++        /// Write the first page as a PNG image at this resolution in dots per inch (96 for one
++        /// pixel per CSS pixel) instead of a PDF.
++        #[arg(long, value_name = "DPI")]
++        png: Option<f32>,
++        /// A style sheet to apply after those of the document, e.g. `@page { size: 58mm 40mm;
++        /// margin: 0 }` (repeatable).
++        #[arg(long = "stylesheet", value_name = "FILE")]
++        stylesheets: Vec<PathBuf>,
+         #[command(flatten)]
+         encryption: EncryptionArgs,
+         #[command(flatten)]
+@@ -501,6 +509,8 @@ fn main() -> Result<()> {
+             timings,
+             repeat,
+             created,
++            png,
++            stylesheets,
+             encryption,
+             sign,
+             limits,
+@@ -589,6 +599,14 @@ fn main() -> Result<()> {
+             if layout_json.is_some() {
+                 document = document.report_layout(true);
+             }
++            // Before the sandbox: the style sheets may be anywhere.
++            for sheet in &stylesheets {
++                let css = std::fs::read_to_string(sheet).with_context(|| format!("reading {}", sheet.display()))?;
++                document = document.stylesheet(sheet.display().to_string(), css);
++            }
++            if let Some(dpi) = png {
++                document = document.png(dpi);
++            }
+             // Before the sandbox: the password files may be anywhere.
+             if let Some(encryption) = encryption.encryption()? {
+                 document = document.encrypt(encryption);
+@@ -650,8 +668,13 @@ fn main() -> Result<()> {
+                 }
+                 bail!("{}", strict_failure(rendered.diagnostics.len()));
+             }
++            let bytes = if png.is_some() {
++                rendered.png.first().map_or(&[][..], Vec::as_slice)
++            } else {
++                &rendered.pdf
++            };
+             output
+-                .write(&rendered.pdf)
++                .write(bytes)
+                 .with_context(|| format!("writing {}", path.display()))?;
+             if let (Some(layout_output), Some(layout)) = (layout_output, &rendered.layout) {
+                 let mut json = serde_json::to_string_pretty(&layout_json::layout_json(layout))?;
+diff --git a/crates/fagus-cli/src/request.rs b/crates/fagus-cli/src/request.rs
+index 1029494..c263eb5 100644
+--- a/crates/fagus-cli/src/request.rs
++++ b/crates/fagus-cli/src/request.rs
+@@ -56,6 +56,9 @@ struct Request {
+     /// The time limit in milliseconds (0 for none), if not the worker's.
+     #[serde(default)]
+     time_limit: Option<f64>,
++    /// Draw the pages as PNG images at this resolution (dots per inch) instead of a PDF.
++    #[serde(default)]
++    png: Option<f32>,
+ }
+ 
+ /// The digital signature of a render request.
+@@ -225,7 +228,8 @@ impl fagus::ResourceLoader for Asker {
+ 
+ /// The answer to a render request: the header of `P` with the PDF, or that of `E`.
+ pub(crate) enum Answer {
+-    Pdf { header: Value, pdf: Vec<u8> },
++    /// A PDF, or the pages as PNG images, one data block each, if the request asked for them.
++    Pdf { header: Value, pdf: Vec<u8>, png: Vec<Vec<u8>> },
+     Error { header: Value },
+ }
+ 
+@@ -277,9 +281,13 @@ pub(crate) fn render(
+             if let Some(layout) = &output.layout {
+                 header["layout"] = crate::layout_json::layout_json(layout);
+             }
++            if !output.png.is_empty() {
++                header["png"] = Value::Bool(true);
++            }
+             Answer::Pdf {
+                 header,
+                 pdf: output.pdf,
++                png: output.png,
+             }
+         }
+         Err((message, found)) => Answer::Error {
+@@ -386,6 +394,9 @@ fn document(
+     if request.layout {
+         document = document.report_layout(true);
+     }
++    if let Some(dpi) = request.png {
++        document = document.png(dpi);
++    }
+     if request.memory_budget.is_some() || request.time_limit.is_some() {
+         let mut limits = limits;
+         if let Some(bytes) = request.memory_budget {
+@@ -573,7 +584,7 @@ mod tests {
+             "a signature with `certificates` needs a caller that answers questions, and there is none"
+         );
+         // Without a question to ask, no caller is needed.
+-        let Answer::Pdf { header, pdf } = render(
++        let Answer::Pdf { header, pdf, .. } = render(
+             &engine,
+             json!({ "id": 3, "html": 0, "ask": false }),
+             vec![b"<p>x</p>".to_vec()],
+diff --git a/crates/fagus-cli/src/worker.rs b/crates/fagus-cli/src/worker.rs
+index 4de3760..119185d 100644
+--- a/crates/fagus-cli/src/worker.rs
++++ b/crates/fagus-cli/src/worker.rs
+@@ -210,7 +210,13 @@ where
+                 let answer = request::render(&engine, frame.header, frame.blobs, Some(&caller));
+                 let mut channel = lock(&channel)?;
+                 match answer {
+-                    Answer::Pdf { header, pdf } => channel.write(PDF, with_memory(header), &[&pdf])?,
++                    Answer::Pdf { header, pdf, png } if !png.is_empty() => {
++                        let blobs: Vec<&[u8]> = png.iter().map(Vec::as_slice).collect();
++                        // Without the PDF, which is empty.
++                        drop(pdf);
++                        channel.write(PDF, with_memory(header), &blobs)?;
++                    }
++                    Answer::Pdf { header, pdf, .. } => channel.write(PDF, with_memory(header), &[&pdf])?,
+                     Answer::Error { header } => channel.write(ERROR, with_memory(header), &[])?,
+                 }
+                 // Once the answer is out, so that the caller does not wait for it.
+@@ -342,6 +348,25 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn sends_one_png_per_page_when_asked() {
++        let html: &[u8] = b"<style>@page { size: 58mm 40mm; margin: 0 }</style><p>a</p><p style=break-before:page>b</p>";
++        let input = frame(RENDER, &json!({ "id": 1, "html": 0, "png": 203 }), &[html]);
++        let output = Shared::default();
++        serve(engine(), io::Cursor::new(input), output.clone()).expect("served");
++        let output = output.0.lock().expect("lock").clone();
++        let frames = frames(&output);
++        assert_eq!(frames[1].kind, PDF);
++        assert_eq!(frames[1].header["png"], true);
++        assert_eq!(frames[1].header["pages"], 2);
++        assert_eq!(frames[1].blobs.len(), 2);
++        for blob in &frames[1].blobs {
++            assert!(blob.starts_with(b"\x89PNG\r\n\x1a\n"));
++            // 58 × 40 mm at 203 dpi: the width and height of the IHDR chunk.
++            assert_eq!(&blob[16..24], &[0, 0, 1, 208, 0, 0, 1, 64]);
++        }
++    }
++
+     #[test]
+     fn reports_the_layout_only_when_asked() {
+         let html: &[u8] = b"<p id=a>x</p>";
+diff --git a/crates/fagus-pdf/src/lib.rs b/crates/fagus-pdf/src/lib.rs
+index f705884..3f8623d 100644
+--- a/crates/fagus-pdf/src/lib.rs
++++ b/crates/fagus-pdf/src/lib.rs
+@@ -21,6 +21,7 @@ pub use memo::Images;
+ mod outline_font;
+ mod parse;
+ pub mod pdf_image;
++pub mod png;
+ mod problems;
+ mod raster;
+ mod rasterizer;
+@@ -394,6 +395,8 @@ pub enum PdfError {
+     Conformance { standard: String, problems: String },
+     #[error("the PDF could not be signed: {0}")]
+     Sign(String),
++    #[error("the PNG could not be drawn: {0}")]
++    Png(String),
+ }
+ 
+ /// A PDF document, written.
+diff --git a/crates/fagus/src/lib.rs b/crates/fagus/src/lib.rs
+index 77de1fd..e89f640 100644
+--- a/crates/fagus/src/lib.rs
++++ b/crates/fagus/src/lib.rs
+@@ -134,6 +134,9 @@ pub struct Document {
+     nesting: frames::Nesting,
+     /// Its memory budget and time limit, if not the engine's.
+     limits: Option<Limits>,
++    /// Whether to draw the pages as PNG images at this resolution (dots per inch) instead of
++    /// writing a PDF (see [`Document::png`]).
++    png: Option<f32>,
+     /// The resources a render of it has loaded, shared with the documents of its frames.
+     loaded: Arc<resources::Loaded>,
+ }
+@@ -252,6 +255,7 @@ impl Document {
+             svg_depth: 0,
+             nesting: frames::Nesting::default(),
+             limits: None,
++            png: None,
+             loaded: Arc::default(),
+         }
+     }
+@@ -509,6 +513,16 @@ impl Document {
+         self.stylesheets.push((name.into(), css.into()));
+         self
+     }
++
++    /// Draws the pages as PNG images at `dpi` dots per inch (96 for one pixel per CSS pixel)
++    /// into [`Output::png`], instead of writing a PDF: [`Output::pdf`] stays empty, and what
++    /// only a PDF has (conformance, attachments, encryption, signatures, form fields, links)
++    /// is left out.
++    #[must_use]
++    pub fn png(mut self, dpi: f32) -> Self {
++        self.png = Some(dpi);
++        self
++    }
+ }
+ 
+ /// Time spent in each phase of rendering.
+@@ -570,6 +584,9 @@ pub struct Output {
+     /// Where the elements with an `id` ended up, if the document asked for it with
+     /// [`Document::report_layout`].
+     pub layout: Option<Layout>,
++    /// The pages as PNG images, one per page, if the document asked for them with
++    /// [`Document::png`].
++    pub png: Vec<Vec<u8>>,
+ }
+ 
+ /// The rendering engine. It keeps fonts, the parsed user agent stylesheet and the faces of
+@@ -1232,6 +1249,31 @@ impl Inner {
+         }
+         diagnostics.extend(missing_glyph);
+ 
++        if let Some(dpi) = input.png {
++            let start = Instant::now();
++            let page_count = pages.len();
++            drop(pages);
++            drop(widgets);
++            let png = match fagus_pdf::png::rasterize_pages(lists, &fonts, dpi) {
++                Ok(png) => png,
++                Err(error) => {
++                    return Err(Failure {
++                        error: error.into(),
++                        diagnostics,
++                    });
++                }
++            };
++            timings.pdf = start.elapsed() + prepared;
++            return Ok(Output {
++                pdf: Vec::new(),
++                pages: page_count,
++                diagnostics,
++                timings,
++                layout,
++                png,
++            });
++        }
++
+         let start = Instant::now();
+         if let Some(profile) = input.factur_x {
+             let problem = match input.declared_profile {
+@@ -1409,6 +1451,7 @@ impl Inner {
+             diagnostics,
+             timings,
+             layout,
++            png: Vec::new(),
+         })
+     }
+ 
+diff --git a/php/fagus/src/Document.php b/php/fagus/src/Document.php
+index e1089a0..50d00f2 100644
+--- a/php/fagus/src/Document.php
++++ b/php/fagus/src/Document.php
+@@ -57,6 +57,9 @@ final class Document
+ 
+     private bool $reportLayout = false;
+ 
++    /** The resolution of the PNG images of the pages, if they are wanted instead of a PDF. */
++    private ?float $png = null;
++
+     /** @var array{userPassword: ?string, ownerPassword: ?string, permissions: ?list<Permission>}|null */
+     private ?array $encryption = null;
+ 
+@@ -335,6 +338,23 @@ final class Document
+         return $copy;
+     }
+ 
++    /**
++     * Draws the pages as PNG images at `$dpi` dots per inch (96 for one pixel per CSS pixel)
++     * instead of writing a PDF: {@see Pdf::images()} holds one PNG per page, and
++     * {@see Pdf::bytes()} is empty. What only a PDF has (PDF/A, attachments, encryption,
++     * signatures, form fields, links) is left out.
++     */
++    public function png(float $dpi = 96.0): self
++    {
++        if (! is_finite($dpi) || $dpi <= 0.0) {
++            throw new InvalidArgumentException("The resolution {$dpi} is not a positive number.");
++        }
++        $copy = clone $this;
++        $copy->png = $dpi;
++
++        return $copy;
++    }
++
+     public function render(?Engine $engine = null): Pdf
+     {
+         $pdf = ($engine ?? Fagus::engine())->render($this);
+@@ -441,6 +461,9 @@ final class Document
+         if ($this->reportLayout) {
+             $header['layout'] = true;
+         }
++        if ($this->png !== null) {
++            $header['png'] = $this->png;
++        }
+         if ($this->encryption !== null) {
+             $header['encryption'] = array_filter([
+                 'userPassword' => $this->encryption['userPassword'],
+diff --git a/php/fagus/src/Engine.php b/php/fagus/src/Engine.php
+index 61c5dd3..688ddfb 100644
+--- a/php/fagus/src/Engine.php
++++ b/php/fagus/src/Engine.php
+@@ -167,9 +167,14 @@ final class Engine
+                         if (($header['forms'] ?? false) === true && ($reply['forms'] ?? false) !== true) {
+                             throw EngineException::withoutForms();
+                         }
++                        // Nor a PDF where the pages were asked for as PNG images.
++                        $png = isset($header['png']);
++                        if ($png && ($reply['png'] ?? false) !== true) {
++                            throw EngineException::withoutPng();
++                        }
+                         $this->rendered($reply);
+ 
+-                        return Pdf::fromReply($reply, $data[0] ?? '');
++                        return $png ? Pdf::fromReply($reply, '', $data) : Pdf::fromReply($reply, $data[0] ?? '');
+                     case 'E':
+                         $this->rendered($reply);
+ 
+diff --git a/php/fagus/src/Exception/EngineException.php b/php/fagus/src/Exception/EngineException.php
+index 52b23b5..206f453 100644
+--- a/php/fagus/src/Exception/EngineException.php
++++ b/php/fagus/src/Exception/EngineException.php
+@@ -84,6 +84,11 @@ final class EngineException extends FagusException
+         return new self('The fagus binary cannot make form fields and wrote the controls as they look. Install the binary of the same release.');
+     }
+ 
++    public static function withoutPng(): self
++    {
++        return new self('The fagus binary cannot draw PNG images and wrote a PDF. Install the binary of the same release.');
++    }
++
+     public static function unexpected(string $kind): self
+     {
+         return new self("The fagus worker sent an unexpected message `{$kind}`.");
+diff --git a/php/fagus/src/Pdf.php b/php/fagus/src/Pdf.php
+index 132393a..debd217 100644
+--- a/php/fagus/src/Pdf.php
++++ b/php/fagus/src/Pdf.php
+@@ -15,6 +15,7 @@ final readonly class Pdf
+      * @param  list<Diagnostic>  $diagnostics
+      * @param  array<string, float>  $timings  milliseconds per phase: parse, style, layout, paint, pdf
+      * @param  ?Layout  $layout  where the elements ended up, if the document asked for it
++     * @param  list<string>  $images  the pages as PNG images, if the document asked for them
+      */
+     public function __construct(
+         private string $bytes,
+@@ -22,6 +23,7 @@ final readonly class Pdf
+         private array $diagnostics = [],
+         private array $timings = [],
+         private ?Layout $layout = null,
++        private array $images = [],
+     ) {}
+ 
+     /**
+@@ -29,7 +31,7 @@ final readonly class Pdf
+      *
+      * @internal
+      */
+-    public static function fromReply(array $reply, string $bytes): self
++    public static function fromReply(array $reply, string $bytes, array $images = []): self
+     {
+         return new self(
+             $bytes,
+@@ -37,9 +39,21 @@ final readonly class Pdf
+             array_values(array_map(Diagnostic::fromArray(...), $reply['diagnostics'] ?? [])),
+             array_map(floatval(...), $reply['timings'] ?? []),
+             is_array($reply['layout'] ?? null) ? Layout::fromArray($reply['layout']) : null,
++            array_values($images),
+         );
+     }
+ 
++    /**
++     * The pages as PNG images, one per page, if the document was rendered with
++     * {@see Document::png()}; else none.
++     *
++     * @return list<string>
++     */
++    public function images(): array
++    {
++        return $this->images;
++    }
++
+     /**
+      * The PDF file.
+      */
+diff --git a/php/laravel/src/PendingPdf.php b/php/laravel/src/PendingPdf.php
+index ae3a409..406996b 100644
+--- a/php/laravel/src/PendingPdf.php
++++ b/php/laravel/src/PendingPdf.php
+@@ -125,6 +125,11 @@ final class PendingPdf implements Responsable
+         return $this->with($this->document->strict($strict));
+     }
+ 
++    public function png(float $dpi = 96.0): self
++    {
++        return $this->with($this->document->png($dpi));
++    }
++
+     public function reportLayout(bool $reportLayout = true): self
+     {
+         return $this->with($this->document->reportLayout($reportLayout));
+diff --git a/crates/fagus-pdf/src/png.rs b/crates/fagus-pdf/src/png.rs
+new file mode 100644
+index 0000000..b371e9a
+--- /dev/null
++++ b/crates/fagus-pdf/src/png.rs
+@@ -0,0 +1,116 @@
++//! Pages as PNG images: the display list of each page drawn with the rasterizer the PDF writer
++//! uses for what only pixels can show (see [`crate::rasterizer`]), on a white sheet.
++
++use fagus_paint::PageList;
++use fagus_text::FontDb;
++use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
++
++use crate::PdfError;
++
++/// The largest side of a page image in pixels.
++pub const MAX_SIDE: u32 = 16_384;
++
++/// Draws every page at `dpi` dots per inch (96 for one pixel per CSS pixel) and encodes each as
++/// an 8-bit RGB PNG. A page's bleed and the room for its marks are left out, and turned pages
++/// are drawn upright.
++pub fn rasterize_pages(pages: Vec<PageList>, fonts: &FontDb, dpi: f32) -> Result<Vec<Vec<u8>>, PdfError> {
++    if !(dpi.is_finite() && dpi > 0.0) {
++        return Err(PdfError::Png(format!("the resolution {dpi} is not a positive number")));
++    }
++    let scale = dpi / 96.0;
++    let mut images = Vec::with_capacity(pages.len());
++    for (index, page) in pages.into_iter().enumerate() {
++        fagus_dom::budget::check_time_now();
++        let side = |px: f32| (px * scale).round().max(1.0);
++        let (width, height) = (side(page.width), side(page.height));
++        if width > MAX_SIDE as f32 || height > MAX_SIDE as f32 {
++            return Err(PdfError::Png(format!(
++                "page {} would be {width} × {height} pixels, more than {MAX_SIDE} on a side",
++                index + 1
++            )));
++        }
++        let (width, height) = (width as u32, height as u32);
++        let drawn = crate::rasterizer::rasterize(&page.items, fonts, width, height, Transform::from_scale(scale, scale))
++            .ok_or_else(|| PdfError::Png(format!("page {} could not be drawn ({width} × {height} pixels)", index + 1)))?;
++        drop(page);
++        let mut sheet = Pixmap::new(width, height)
++            .ok_or_else(|| PdfError::Png(format!("page {} could not be drawn ({width} × {height} pixels)", index + 1)))?;
++        sheet.fill(Color::WHITE);
++        sheet.draw_pixmap(0, 0, drawn.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
++        drop(drawn);
++        images.push(encode_rgb(&sheet).map_err(|error| PdfError::Png(error.to_string()))?);
++    }
++    Ok(images)
++}
++
++/// An opaque pixmap as an 8-bit RGB PNG: the sheet is white, so every pixel is opaque and its
++/// premultiplied color is its color.
++fn encode_rgb(pixmap: &Pixmap) -> Result<Vec<u8>, png::EncodingError> {
++    let mut rgb = Vec::with_capacity(pixmap.width() as usize * pixmap.height() as usize * 3);
++    for pixel in pixmap.pixels() {
++        rgb.extend_from_slice(&[pixel.red(), pixel.green(), pixel.blue()]);
++    }
++    let mut bytes = Vec::new();
++    {
++        let mut encoder = png::Encoder::new(&mut bytes, pixmap.width(), pixmap.height());
++        encoder.set_color(png::ColorType::Rgb);
++        encoder.set_depth(png::BitDepth::Eight);
++        encoder.set_compression(png::Compression::Fast);
++        let mut writer = encoder.write_header()?;
++        writer.write_image_data(&rgb)?;
++        writer.finish()?;
++    }
++    Ok(bytes)
++}
++
++#[cfg(test)]
++mod tests {
++    use fagus_paint::{Item, RectF};
++    use fagus_style::values::Rgba;
++
++    use super::*;
++
++    fn page(width: f32, height: f32, items: Vec<Item>) -> PageList {
++        PageList {
++            width,
++            height,
++            items,
++            bleed: 0.0,
++            marks: fagus_layout::PageMarks::default(),
++            orientation: fagus_layout::PageOrientation::Upright,
++        }
++    }
++
++    #[test]
++    fn draws_pages_on_white_at_the_resolution() {
++        let red = Rgba::from_u8(255, 0, 0, 1.0);
++        let square = Item::Rect {
++            rect: RectF {
++                x: 0.0,
++                y: 0.0,
++                width: 10.0,
++                height: 10.0,
++            },
++            color: red,
++            radii: None,
++        };
++        let fonts = FontDb::new();
++        let images = rasterize_pages(vec![page(20.0, 10.0, vec![square]), page(5.0, 5.0, Vec::new())], &fonts, 192.0)
++            .expect("drawn");
++        assert_eq!(images.len(), 2);
++        let decoder = png::Decoder::new(std::io::Cursor::new(&images[0]));
++        let mut reader = decoder.read_info().expect("a PNG");
++        let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
++        let info = reader.next_frame(&mut pixels).expect("a frame");
++        assert_eq!((info.width, info.height), (40, 20));
++        assert_eq!(&pixels[..3], &[255, 0, 0], "the square, two pixels per CSS pixel");
++        let right = (19 * 40 + 39) * 3;
++        assert_eq!(&pixels[right..right + 3], &[255, 255, 255], "the white sheet");
++    }
++
++    #[test]
++    fn refuses_a_resolution_that_is_not_positive() {
++        let fonts = FontDb::new();
++        assert!(rasterize_pages(vec![page(1.0, 1.0, Vec::new())], &fonts, 0.0).is_err());
++    }
++}

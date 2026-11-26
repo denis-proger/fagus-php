@@ -1,0 +1,8 @@
+# Бинарник: без нормализации концов строк и без текстового диффа.
+/php/fagus/bin/fagus binary
+
+# В архив, который Composer ставит в vendor/, идут только пакет и лицензии: сборка и патчи
+# остаются в репозитории.
+/build.sh export-ignore
+/patches export-ignore
+/.gitattributes export-ignore

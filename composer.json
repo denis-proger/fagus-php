@@ -1,0 +1,22 @@
+{
+    "name": "mpfit/fagus",
+    "description": "nforst/fagus 1.1.1 (HTML и CSS → PDF без браузера) с выводом страниц в PNG: PHP-клиент и бинарник для linux x86_64, glibc ≥ 2.35.",
+    "type": "library",
+    "license": "MIT OR Apache-2.0",
+    "homepage": "https://github.com/nforst/fagus",
+    "keywords": ["pdf", "png", "html-to-pdf", "html-to-png", "fagus", "binary"],
+    "require": {
+        "php": "^8.3"
+    },
+    "conflict": {
+        "nforst/fagus": "*"
+    },
+    "bin": [
+        "php/fagus/bin/fagus"
+    ],
+    "autoload": {
+        "psr-4": {
+            "Fagus\\": "php/fagus/src/"
+        }
+    }
+}
