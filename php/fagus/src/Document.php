@@ -60,6 +60,13 @@ final class Document
     /** The resolution of the PNG images of the pages, if they are wanted instead of a PDF. */
     private ?float $png = null;
 
+    /** The rows of pixels to draw from the top of each page, if not all of them. */
+    private ?int $pngHeight = null;
+
+    private bool $pngMonochrome = false;
+
+    private bool $pngFirstPageOnly = false;
+
     /** @var array{userPassword: ?string, ownerPassword: ?string, permissions: ?list<Permission>}|null */
     private ?array $encryption = null;
 
@@ -343,14 +350,28 @@ final class Document
      * instead of writing a PDF: {@see Pdf::images()} holds one PNG per page, and
      * {@see Pdf::bytes()} is empty. What only a PDF has (PDF/A, attachments, encryption,
      * signatures, form fields, links) is left out.
+     *
+     * - `$height`: draw only this many rows of pixels from the top of each page. The page keeps
+     *   its size for the layout, so on a page taller than the image a line that overflows the
+     *   image is cut off at its edge rather than moved to the next page.
+     * - `$monochrome`: one bit per pixel instead of 8-bit RGB, each pixel black or white by the
+     *   threshold of ImageMagick 6 (`-colorspace Gray -threshold 50%`: Rec. 709 luma of the sRGB
+     *   values), with unfiltered rows and white padding bits.
+     * - `$firstPageOnly`: draw only the first page.
      */
-    public function png(float $dpi = 96.0): self
+    public function png(float $dpi = 96.0, ?int $height = null, bool $monochrome = false, bool $firstPageOnly = false): self
     {
         if (! is_finite($dpi) || $dpi <= 0.0) {
             throw new InvalidArgumentException("The resolution {$dpi} is not a positive number.");
         }
+        if ($height !== null && $height < 1) {
+            throw new InvalidArgumentException("The height {$height} is not a positive number of pixels.");
+        }
         $copy = clone $this;
         $copy->png = $dpi;
+        $copy->pngHeight = $height;
+        $copy->pngMonochrome = $monochrome;
+        $copy->pngFirstPageOnly = $firstPageOnly;
 
         return $copy;
     }
@@ -463,6 +484,15 @@ final class Document
         }
         if ($this->png !== null) {
             $header['png'] = $this->png;
+            if ($this->pngHeight !== null) {
+                $header['pngHeight'] = $this->pngHeight;
+            }
+            if ($this->pngMonochrome) {
+                $header['pngMonochrome'] = true;
+            }
+            if ($this->pngFirstPageOnly) {
+                $header['pngFirstPageOnly'] = true;
+            }
         }
         if ($this->encryption !== null) {
             $header['encryption'] = array_filter([

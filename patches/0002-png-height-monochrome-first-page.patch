@@ -1,0 +1,560 @@
+diff --git a/crates/fagus-cli/src/main.rs b/crates/fagus-cli/src/main.rs
+index 93487e1..3625a8b 100644
+--- a/crates/fagus-cli/src/main.rs
++++ b/crates/fagus-cli/src/main.rs
+@@ -105,6 +105,14 @@ enum Command {
+         /// pixel per CSS pixel) instead of a PDF.
+         #[arg(long, value_name = "DPI")]
+         png: Option<f32>,
++        /// With `--png`: draw only this many rows of pixels from the top of the page; what
++        /// overflows below is cut off.
++        #[arg(long, value_name = "PIXELS", requires = "png")]
++        png_height: Option<u32>,
++        /// With `--png`: one bit per pixel, black or white by the threshold of ImageMagick
++        /// (`-colorspace Gray -threshold 50%`), instead of 8-bit RGB.
++        #[arg(long, requires = "png")]
++        png_monochrome: bool,
+         /// A style sheet to apply after those of the document, e.g. `@page { size: 58mm 40mm;
+         /// margin: 0 }` (repeatable).
+         #[arg(long = "stylesheet", value_name = "FILE")]
+@@ -510,6 +518,8 @@ fn main() -> Result<()> {
+             repeat,
+             created,
+             png,
++            png_height,
++            png_monochrome,
+             stylesheets,
+             encryption,
+             sign,
+@@ -605,7 +615,13 @@ fn main() -> Result<()> {
+                 document = document.stylesheet(sheet.display().to_string(), css);
+             }
+             if let Some(dpi) = png {
+-                document = document.png(dpi);
++                // Only the first page is written.
++                document = document.png_options(fagus::PngOptions {
++                    height: png_height,
++                    monochrome: png_monochrome,
++                    first_page_only: true,
++                    ..fagus::PngOptions::new(dpi)
++                });
+             }
+             // Before the sandbox: the password files may be anywhere.
+             if let Some(encryption) = encryption.encryption()? {
+diff --git a/crates/fagus-cli/src/request.rs b/crates/fagus-cli/src/request.rs
+index c263eb5..7e56834 100644
+--- a/crates/fagus-cli/src/request.rs
++++ b/crates/fagus-cli/src/request.rs
+@@ -59,6 +59,15 @@ struct Request {
+     /// Draw the pages as PNG images at this resolution (dots per inch) instead of a PDF.
+     #[serde(default)]
+     png: Option<f32>,
++    /// With `png`: draw only this many rows of pixels from the top of each page.
++    #[serde(default)]
++    png_height: Option<u32>,
++    /// With `png`: one bit per pixel, black or white, instead of 8-bit RGB.
++    #[serde(default)]
++    png_monochrome: bool,
++    /// With `png`: draw only the first page.
++    #[serde(default)]
++    png_first_page_only: bool,
+ }
+ 
+ /// The digital signature of a render request.
+@@ -395,7 +404,12 @@ fn document(
+         document = document.report_layout(true);
+     }
+     if let Some(dpi) = request.png {
+-        document = document.png(dpi);
++        document = document.png_options(fagus::PngOptions {
++            height: request.png_height,
++            monochrome: request.png_monochrome,
++            first_page_only: request.png_first_page_only,
++            ..fagus::PngOptions::new(dpi)
++        });
+     }
+     if request.memory_budget.is_some() || request.time_limit.is_some() {
+         let mut limits = limits;
+diff --git a/crates/fagus-cli/src/worker.rs b/crates/fagus-cli/src/worker.rs
+index 119185d..f54e74d 100644
+--- a/crates/fagus-cli/src/worker.rs
++++ b/crates/fagus-cli/src/worker.rs
+@@ -367,6 +367,24 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn sends_the_first_page_cut_and_in_one_bit_when_asked() {
++        let html: &[u8] = b"<style>@page { size: 58mm 80mm; margin: 0 }</style><p>a</p><p style=break-before:page>b</p>";
++        let header = json!({ "id": 1, "html": 0, "png": 203, "pngHeight": 320, "pngMonochrome": true, "pngFirstPageOnly": true });
++        let input = frame(RENDER, &header, &[html]);
++        let output = Shared::default();
++        serve(engine(), io::Cursor::new(input), output.clone()).expect("served");
++        let output = output.0.lock().expect("lock").clone();
++        let frames = frames(&output);
++        assert_eq!(frames[1].kind, PDF);
++        assert_eq!(frames[1].header["png"], true);
++        assert_eq!(frames[1].header["pages"], 2, "the layout still has both pages");
++        assert_eq!(frames[1].blobs.len(), 1, "only the first is drawn");
++        let blob = &frames[1].blobs[0];
++        // 58 mm at 203 dpi wide, 320 rows high, 1 bit, grayscale: the IHDR chunk.
++        assert_eq!(&blob[16..26], &[0, 0, 1, 208, 0, 0, 1, 64, 1, 0]);
++    }
++
+     #[test]
+     fn reports_the_layout_only_when_asked() {
+         let html: &[u8] = b"<p id=a>x</p>";
+diff --git a/crates/fagus-pdf/src/png.rs b/crates/fagus-pdf/src/png.rs
+index b371e9a..9d0972f 100644
+--- a/crates/fagus-pdf/src/png.rs
++++ b/crates/fagus-pdf/src/png.rs
+@@ -10,16 +10,50 @@ use crate::PdfError;
+ /// The largest side of a page image in pixels.
+ pub const MAX_SIDE: u32 = 16_384;
+ 
+-/// Draws every page at `dpi` dots per inch (96 for one pixel per CSS pixel) and encodes each as
+-/// an 8-bit RGB PNG. A page's bleed and the room for its marks are left out, and turned pages
+-/// are drawn upright.
+-pub fn rasterize_pages(pages: Vec<PageList>, fonts: &FontDb, dpi: f32) -> Result<Vec<Vec<u8>>, PdfError> {
++/// How to draw the pages as PNG images.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct PngOptions {
++    /// The resolution in dots per inch: 96 for one pixel per CSS pixel.
++    pub dpi: f32,
++    /// Draw only this many rows of pixels from the top of each page, if fewer than the page has.
++    /// The page keeps its size for the layout: what overflows below the image is cut off rather
++    /// than moved to the next page, so a page taller than the image keeps a line that sticks out.
++    pub height: Option<u32>,
++    /// One bit per pixel instead of 8-bit RGB: each pixel black or white, by the threshold a
++    /// thermal printer driver built on ImageMagick applies (see [`is_white`]).
++    pub monochrome: bool,
++    /// Draw only the first page.
++    pub first_page_only: bool,
++}
++
++impl PngOptions {
++    /// Every page, whole, as 8-bit RGB at `dpi` dots per inch.
++    #[must_use]
++    pub fn new(dpi: f32) -> Self {
++        Self {
++            dpi,
++            height: None,
++            monochrome: false,
++            first_page_only: false,
++        }
++    }
++}
++
++/// Draws the pages at the resolution of `options` and encodes each as a PNG: 8-bit RGB, or one
++/// bit per pixel if the options ask for it. A page's bleed and the room for its marks are left
++/// out, and turned pages are drawn upright.
++pub fn rasterize_pages(pages: Vec<PageList>, fonts: &FontDb, options: &PngOptions) -> Result<Vec<Vec<u8>>, PdfError> {
++    let dpi = options.dpi;
+     if !(dpi.is_finite() && dpi > 0.0) {
+         return Err(PdfError::Png(format!("the resolution {dpi} is not a positive number")));
+     }
++    if options.height == Some(0) {
++        return Err(PdfError::Png("the height of the images is 0 pixels".to_string()));
++    }
+     let scale = dpi / 96.0;
+-    let mut images = Vec::with_capacity(pages.len());
+-    for (index, page) in pages.into_iter().enumerate() {
++    let count = if options.first_page_only { pages.len().min(1) } else { pages.len() };
++    let mut images = Vec::with_capacity(count);
++    for (index, page) in pages.into_iter().take(count).enumerate() {
+         fagus_dom::budget::check_time_now();
+         let side = |px: f32| (px * scale).round().max(1.0);
+         let (width, height) = (side(page.width), side(page.height));
+@@ -29,7 +63,9 @@ pub fn rasterize_pages(pages: Vec<PageList>, fonts: &FontDb, dpi: f32) -> Result
+                 index + 1
+             )));
+         }
+-        let (width, height) = (width as u32, height as u32);
++        let width = width as u32;
++        // Only the rows that end up in the image are drawn.
++        let height = options.height.map_or(height as u32, |rows| rows.min(height as u32));
+         let drawn = crate::rasterizer::rasterize(&page.items, fonts, width, height, Transform::from_scale(scale, scale))
+             .ok_or_else(|| PdfError::Png(format!("page {} could not be drawn ({width} × {height} pixels)", index + 1)))?;
+         drop(page);
+@@ -38,7 +74,12 @@ pub fn rasterize_pages(pages: Vec<PageList>, fonts: &FontDb, dpi: f32) -> Result
+         sheet.fill(Color::WHITE);
+         sheet.draw_pixmap(0, 0, drawn.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+         drop(drawn);
+-        images.push(encode_rgb(&sheet).map_err(|error| PdfError::Png(error.to_string()))?);
++        let encoded = if options.monochrome {
++            encode_monochrome(&sheet)
++        } else {
++            encode_rgb(&sheet)
++        };
++        images.push(encoded.map_err(|error| PdfError::Png(error.to_string()))?);
+     }
+     Ok(images)
+ }
+@@ -63,6 +104,47 @@ fn encode_rgb(pixmap: &Pixmap) -> Result<Vec<u8>, png::EncodingError> {
+     Ok(bytes)
+ }
+ 
++/// An opaque pixmap as a 1-bit grayscale PNG (1 is white): eight pixels a byte, the leftmost in
++/// the highest bit, and the bits that pad a row to whole bytes white. The rows are not filtered,
++/// so that the image data, once inflated, is the bitmap itself behind a 0 byte per row. The data
++/// is an eighth of 8-bit gray, so zlib at its default level costs little; the fast deflate of
++/// [`png::Compression::Fast`], tuned for 8-bit samples, makes 1-bit labels several times larger.
++fn encode_monochrome(pixmap: &Pixmap) -> Result<Vec<u8>, png::EncodingError> {
++    let width = pixmap.width() as usize;
++    let bytes_per_row = width.div_ceil(8);
++    let mut bits = vec![0xFF_u8; bytes_per_row * pixmap.height() as usize];
++    for (row, pixels) in bits.chunks_exact_mut(bytes_per_row).zip(pixmap.pixels().chunks_exact(width)) {
++        for (x, pixel) in pixels.iter().enumerate() {
++            if !is_white(pixel.red(), pixel.green(), pixel.blue()) {
++                row[x / 8] &= !(0x80 >> (x % 8));
++            }
++        }
++    }
++    let mut bytes = Vec::new();
++    {
++        let mut encoder = png::Encoder::new(&mut bytes, pixmap.width(), pixmap.height());
++        encoder.set_color(png::ColorType::Grayscale);
++        encoder.set_depth(png::BitDepth::One);
++        encoder.set_compression(png::Compression::Balanced);
++        // After the compression, which picks a filter of its own.
++        encoder.set_filter(png::Filter::NoFilter);
++        let mut writer = encoder.write_header()?;
++        writer.write_image_data(&bits)?;
++        writer.finish()?;
++    }
++    Ok(bytes)
++}
++
++/// Whether a pixel is white in one bit, by the threshold of ImageMagick 6 at 16 bits per sample
++/// (`-colorspace Gray -threshold 50%`): the Rec. 709 luma of the sRGB values, without
++/// linearizing them, scaled to 16 bits and rounded, then white above half. The same arithmetic
++/// in the same order, so that the bitmap matches the one a printer driver built on it makes from
++/// the RGB image dot for dot; checked against ImageMagick 6.9.11 for all 2²⁴ colors.
++fn is_white(red: u8, green: u8, blue: u8) -> bool {
++    let luma = 0.212656 * (f64::from(red) * 257.0) + 0.715158 * (f64::from(green) * 257.0) + 0.072186 * (f64::from(blue) * 257.0);
++    (luma + 0.5).floor() > 32767.0
++}
++
+ #[cfg(test)]
+ mod tests {
+     use fagus_paint::{Item, RectF};
+@@ -81,28 +163,38 @@ mod tests {
+         }
+     }
+ 
+-    #[test]
+-    fn draws_pages_on_white_at_the_resolution() {
+-        let red = Rgba::from_u8(255, 0, 0, 1.0);
+-        let square = Item::Rect {
+-            rect: RectF {
+-                x: 0.0,
+-                y: 0.0,
+-                width: 10.0,
+-                height: 10.0,
+-            },
+-            color: red,
++    fn rect(x: f32, y: f32, width: f32, height: f32, color: Rgba) -> Item {
++        Item::Rect {
++            rect: RectF { x, y, width, height },
++            color,
+             radii: None,
+-        };
+-        let fonts = FontDb::new();
+-        let images = rasterize_pages(vec![page(20.0, 10.0, vec![square]), page(5.0, 5.0, Vec::new())], &fonts, 192.0)
+-            .expect("drawn");
+-        assert_eq!(images.len(), 2);
+-        let decoder = png::Decoder::new(std::io::Cursor::new(&images[0]));
++        }
++    }
++
++    /// The image as it decodes: width, height, color type, bit depth and the raw rows.
++    fn decode(image: &[u8]) -> (u32, u32, png::ColorType, png::BitDepth, Vec<u8>) {
++        let mut decoder = png::Decoder::new(std::io::Cursor::new(image));
++        decoder.set_transformations(png::Transformations::IDENTITY);
+         let mut reader = decoder.read_info().expect("a PNG");
+         let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+         let info = reader.next_frame(&mut pixels).expect("a frame");
+-        assert_eq!((info.width, info.height), (40, 20));
++        pixels.truncate(info.buffer_size());
++        (info.width, info.height, info.color_type, info.bit_depth, pixels)
++    }
++
++    #[test]
++    fn draws_pages_on_white_at_the_resolution() {
++        let square = rect(0.0, 0.0, 10.0, 10.0, Rgba::from_u8(255, 0, 0, 1.0));
++        let fonts = FontDb::new();
++        let images = rasterize_pages(
++            vec![page(20.0, 10.0, vec![square]), page(5.0, 5.0, Vec::new())],
++            &fonts,
++            &PngOptions::new(192.0),
++        )
++        .expect("drawn");
++        assert_eq!(images.len(), 2);
++        let (width, height, color, depth, pixels) = decode(&images[0]);
++        assert_eq!((width, height, color, depth), (40, 20, png::ColorType::Rgb, png::BitDepth::Eight));
+         assert_eq!(&pixels[..3], &[255, 0, 0], "the square, two pixels per CSS pixel");
+         let right = (19 * 40 + 39) * 3;
+         assert_eq!(&pixels[right..right + 3], &[255, 255, 255], "the white sheet");
+@@ -111,6 +203,123 @@ mod tests {
+     #[test]
+     fn refuses_a_resolution_that_is_not_positive() {
+         let fonts = FontDb::new();
+-        assert!(rasterize_pages(vec![page(1.0, 1.0, Vec::new())], &fonts, 0.0).is_err());
++        assert!(rasterize_pages(vec![page(1.0, 1.0, Vec::new())], &fonts, &PngOptions::new(0.0)).is_err());
++    }
++
++    #[test]
++    fn refuses_a_height_of_no_rows() {
++        let fonts = FontDb::new();
++        let options = PngOptions {
++            height: Some(0),
++            ..PngOptions::new(96.0)
++        };
++        assert!(rasterize_pages(vec![page(1.0, 1.0, Vec::new())], &fonts, &options).is_err());
++    }
++
++    #[test]
++    fn cuts_the_image_at_the_height_and_keeps_what_overflows_into_it() {
++        // A bar across the boundary of the image: its top half is in the image, its bottom half
++        // below it, and a bar wholly below the image is not drawn at all.
++        let across = rect(0.0, 8.0, 4.0, 4.0, Rgba::from_u8(0, 0, 0, 1.0));
++        let below = rect(4.0, 14.0, 4.0, 4.0, Rgba::from_u8(0, 0, 0, 1.0));
++        let fonts = FontDb::new();
++        let options = PngOptions {
++            height: Some(10),
++            ..PngOptions::new(96.0)
++        };
++        let images = rasterize_pages(vec![page(8.0, 20.0, vec![across, below])], &fonts, &options).expect("drawn");
++        let (width, height, _, _, pixels) = decode(&images[0]);
++        assert_eq!((width, height), (8, 10));
++        let at = |x: usize, y: usize| &pixels[(y * 8 + x) * 3..(y * 8 + x) * 3 + 3];
++        assert_eq!(at(0, 9), &[0, 0, 0], "the top half of the bar across the boundary");
++        assert_eq!(at(0, 7), &[255, 255, 255], "above the bar");
++    }
++
++    #[test]
++    fn keeps_the_page_height_when_the_image_would_be_taller() {
++        let fonts = FontDb::new();
++        let options = PngOptions {
++            height: Some(500),
++            ..PngOptions::new(96.0)
++        };
++        let images = rasterize_pages(vec![page(8.0, 20.0, Vec::new())], &fonts, &options).expect("drawn");
++        let (width, height, _, _, _) = decode(&images[0]);
++        assert_eq!((width, height), (8, 20));
++    }
++
++    #[test]
++    fn draws_only_the_first_page_when_asked() {
++        let fonts = FontDb::new();
++        let options = PngOptions {
++            first_page_only: true,
++            ..PngOptions::new(96.0)
++        };
++        let images = rasterize_pages(vec![page(8.0, 8.0, Vec::new()), page(8.0, 8.0, Vec::new())], &fonts, &options)
++            .expect("drawn");
++        assert_eq!(images.len(), 1);
++        assert!(rasterize_pages(Vec::new(), &fonts, &options).expect("drawn").is_empty());
++    }
++
++    #[test]
++    fn draws_one_bit_per_pixel_with_white_padding_and_unfiltered_rows() {
++        // 10 pixels wide, so each row takes 2 bytes and 6 bits of padding. Black in columns 0 and
++        // 9, a dark red that is black by its luma in column 4, and a light green that is white.
++        let fonts = FontDb::new();
++        let items = vec![
++            rect(0.0, 0.0, 1.0, 2.0, Rgba::from_u8(0, 0, 0, 1.0)),
++            rect(9.0, 0.0, 1.0, 2.0, Rgba::from_u8(0, 0, 0, 1.0)),
++            rect(4.0, 0.0, 1.0, 2.0, Rgba::from_u8(200, 60, 60, 1.0)),
++            rect(6.0, 0.0, 1.0, 2.0, Rgba::from_u8(120, 200, 120, 1.0)),
++        ];
++        let options = PngOptions {
++            monochrome: true,
++            ..PngOptions::new(96.0)
++        };
++        let images = rasterize_pages(vec![page(10.0, 2.0, items)], &fonts, &options).expect("drawn");
++        let (width, height, color, depth, rows) = decode(&images[0]);
++        assert_eq!((width, height, color, depth), (10, 2, png::ColorType::Grayscale, png::BitDepth::One));
++        assert_eq!(rows, vec![0b0111_0111, 0b1011_1111, 0b0111_0111, 0b1011_1111]);
++        // No filter on any row: the inflated image data is the rows above, each behind a 0 byte.
++        let data = idat(&images[0]);
++        let mut inflated = Vec::new();
++        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(data.as_slice()), &mut inflated).expect("zlib");
++        assert_eq!(inflated, vec![0, 0b0111_0111, 0b1011_1111, 0, 0b0111_0111, 0b1011_1111]);
++    }
++
++    /// The concatenated data of the `IDAT` chunks of a PNG.
++    fn idat(image: &[u8]) -> Vec<u8> {
++        let mut data = Vec::new();
++        let mut at = 8;
++        while at + 8 <= image.len() {
++            let length = u32::from_be_bytes(image[at..at + 4].try_into().expect("4 bytes")) as usize;
++            if &image[at + 4..at + 8] == b"IDAT" {
++                data.extend_from_slice(&image[at + 8..at + 8 + length]);
++            }
++            at += 12 + length;
++        }
++        data
++    }
++
++    #[test]
++    fn thresholds_like_image_magick() {
++        // Grays: black up to 127, white from 128.
++        assert!(!is_white(0, 0, 0));
++        assert!(!is_white(127, 127, 127));
++        assert!(is_white(128, 128, 128));
++        assert!(is_white(255, 255, 255));
++        // The colors whose 16-bit luma lies closest to the threshold of 32 767.5, on either side,
++        // with the verdict of ImageMagick 6.9.11 Q16 (`-colorspace Gray -threshold 50%`).
++        for (red, green, blue, white) in [
++            (94, 147, 33, true),     // 32 767.507196
++            (57, 147, 142, true),    // 32 767.507710
++            (20, 147, 251, true),    // 32 767.508224
++            (152, 124, 90, true),    // 32 767.511308
++            (161, 108, 222, false),  // 32 767.492804
++            (198, 108, 113, false),  // 32 767.492290
++            (235, 108, 4, false),    // 32 767.491776
++            (103, 131, 165, false),  // 32 767.488692
++        ] {
++            assert_eq!(is_white(red, green, blue), white, "rgb({red}, {green}, {blue})");
++        }
+     }
+ }
+diff --git a/crates/fagus/src/lib.rs b/crates/fagus/src/lib.rs
+index e89f640..7b9348d 100644
+--- a/crates/fagus/src/lib.rs
++++ b/crates/fagus/src/lib.rs
+@@ -47,6 +47,7 @@ pub use fagus_pdf::sign::{
+     Algorithm, Certification, Placement, Revocation, RevocationRequest, Signature, Signer, Timestamper,
+     timestamp_request,
+ };
++pub use fagus_pdf::png::PngOptions;
+ pub use fagus_pdf::{Attachment, Conformance, Date, Encryption, PdfError, Permission, Relationship};
+ pub use fagus_text::FontError;
+ pub use layout_info::{Layout, LayoutBox, LayoutElement, LayoutPage, LayoutRow, RowSection};
+@@ -134,9 +135,9 @@ pub struct Document {
+     nesting: frames::Nesting,
+     /// Its memory budget and time limit, if not the engine's.
+     limits: Option<Limits>,
+-    /// Whether to draw the pages as PNG images at this resolution (dots per inch) instead of
+-    /// writing a PDF (see [`Document::png`]).
+-    png: Option<f32>,
++    /// How to draw the pages as PNG images instead of writing a PDF, if it should (see
++    /// [`Document::png`]).
++    png: Option<PngOptions>,
+     /// The resources a render of it has loaded, shared with the documents of its frames.
+     loaded: Arc<resources::Loaded>,
+ }
+@@ -519,8 +520,15 @@ impl Document {
+     /// only a PDF has (conformance, attachments, encryption, signatures, form fields, links)
+     /// is left out.
+     #[must_use]
+-    pub fn png(mut self, dpi: f32) -> Self {
+-        self.png = Some(dpi);
++    pub fn png(self, dpi: f32) -> Self {
++        self.png_options(PngOptions::new(dpi))
++    }
++
++    /// Draws the pages as PNG images the way `options` says, instead of writing a PDF, like
++    /// [`Document::png`]: only the top rows of each page, one bit per pixel, only the first page.
++    #[must_use]
++    pub fn png_options(mut self, options: PngOptions) -> Self {
++        self.png = Some(options);
+         self
+     }
+ }
+@@ -1249,12 +1257,12 @@ impl Inner {
+         }
+         diagnostics.extend(missing_glyph);
+ 
+-        if let Some(dpi) = input.png {
++        if let Some(options) = input.png {
+             let start = Instant::now();
+             let page_count = pages.len();
+             drop(pages);
+             drop(widgets);
+-            let png = match fagus_pdf::png::rasterize_pages(lists, &fonts, dpi) {
++            let png = match fagus_pdf::png::rasterize_pages(lists, &fonts, &options) {
+                 Ok(png) => png,
+                 Err(error) => {
+                     return Err(Failure {
+diff --git a/php/fagus/src/Document.php b/php/fagus/src/Document.php
+index 50d00f2..6652bdb 100644
+--- a/php/fagus/src/Document.php
++++ b/php/fagus/src/Document.php
+@@ -60,6 +60,13 @@ final class Document
+     /** The resolution of the PNG images of the pages, if they are wanted instead of a PDF. */
+     private ?float $png = null;
+ 
++    /** The rows of pixels to draw from the top of each page, if not all of them. */
++    private ?int $pngHeight = null;
++
++    private bool $pngMonochrome = false;
++
++    private bool $pngFirstPageOnly = false;
++
+     /** @var array{userPassword: ?string, ownerPassword: ?string, permissions: ?list<Permission>}|null */
+     private ?array $encryption = null;
+ 
+@@ -343,14 +350,28 @@ final class Document
+      * instead of writing a PDF: {@see Pdf::images()} holds one PNG per page, and
+      * {@see Pdf::bytes()} is empty. What only a PDF has (PDF/A, attachments, encryption,
+      * signatures, form fields, links) is left out.
++     *
++     * - `$height`: draw only this many rows of pixels from the top of each page. The page keeps
++     *   its size for the layout, so on a page taller than the image a line that overflows the
++     *   image is cut off at its edge rather than moved to the next page.
++     * - `$monochrome`: one bit per pixel instead of 8-bit RGB, each pixel black or white by the
++     *   threshold of ImageMagick 6 (`-colorspace Gray -threshold 50%`: Rec. 709 luma of the sRGB
++     *   values), with unfiltered rows and white padding bits.
++     * - `$firstPageOnly`: draw only the first page.
+      */
+-    public function png(float $dpi = 96.0): self
++    public function png(float $dpi = 96.0, ?int $height = null, bool $monochrome = false, bool $firstPageOnly = false): self
+     {
+         if (! is_finite($dpi) || $dpi <= 0.0) {
+             throw new InvalidArgumentException("The resolution {$dpi} is not a positive number.");
+         }
++        if ($height !== null && $height < 1) {
++            throw new InvalidArgumentException("The height {$height} is not a positive number of pixels.");
++        }
+         $copy = clone $this;
+         $copy->png = $dpi;
++        $copy->pngHeight = $height;
++        $copy->pngMonochrome = $monochrome;
++        $copy->pngFirstPageOnly = $firstPageOnly;
+ 
+         return $copy;
+     }
+@@ -463,6 +484,15 @@ final class Document
+         }
+         if ($this->png !== null) {
+             $header['png'] = $this->png;
++            if ($this->pngHeight !== null) {
++                $header['pngHeight'] = $this->pngHeight;
++            }
++            if ($this->pngMonochrome) {
++                $header['pngMonochrome'] = true;
++            }
++            if ($this->pngFirstPageOnly) {
++                $header['pngFirstPageOnly'] = true;
++            }
+         }
+         if ($this->encryption !== null) {
+             $header['encryption'] = array_filter([
+diff --git a/php/laravel/src/PendingPdf.php b/php/laravel/src/PendingPdf.php
+index 406996b..c2d874d 100644
+--- a/php/laravel/src/PendingPdf.php
++++ b/php/laravel/src/PendingPdf.php
+@@ -125,9 +125,9 @@ final class PendingPdf implements Responsable
+         return $this->with($this->document->strict($strict));
+     }
+ 
+-    public function png(float $dpi = 96.0): self
++    public function png(float $dpi = 96.0, ?int $height = null, bool $monochrome = false, bool $firstPageOnly = false): self
+     {
+-        return $this->with($this->document->png($dpi));
++        return $this->with($this->document->png($dpi, $height, $monochrome, $firstPageOnly));
+     }
+ 
+     public function reportLayout(bool $reportLayout = true): self

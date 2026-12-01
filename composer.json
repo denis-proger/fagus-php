@@ -1,6 +1,6 @@
 {
     "name": "mpfit/fagus",
-    "description": "nforst/fagus 1.1.1 (HTML и CSS → PDF без браузера) с выводом страниц в PNG: PHP-клиент и бинарник для linux x86_64, glibc ≥ 2.35.",
+    "description": "nforst/fagus 1.1.1 (HTML и CSS → PDF без браузера) с выводом страниц в PNG (в том числе 1-битный с обрезкой по высоте — для термопринтеров): PHP-клиент и бинарник для linux x86_64, glibc ≥ 2.35.",
     "type": "library",
     "license": "MIT OR Apache-2.0",
     "homepage": "https://github.com/nforst/fagus",
